@@ -266,12 +266,15 @@ class PreprocessingOptions:
 class TensorOptions:
     """How the input becomes a tensor; see `load_tensor_from_parquet`.
     `exclude_subjects` are left out as if absent from the input (stored
-    sorted and de-duplicated)."""
+    sorted and de-duplicated). `invalid_roi_fraction` None is the method's
+    own rule: 1 for CP (impute every column finite somewhere), 0 for
+    PARAFAC2/CMF (drop every column with a non-finite entry)."""
 
     scale: bool = True
     center: bool = False
     min_timepoints: int | None = None
-    max_invalid_fraction: float = 0.9
+    invalid_session_fraction: float = 0.5
+    invalid_roi_fraction: float | None = None
     exclude_subjects: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -285,10 +288,27 @@ class TensorOptions:
             self.min_timepoints is None or self.min_timepoints >= 1,
             f"min_timepoints must be >= 1, got {self.min_timepoints}",
         )
-        _check(
-            0.0 <= self.max_invalid_fraction <= 1.0,
-            f"max_invalid_fraction must be in [0, 1], got {self.max_invalid_fraction}",
-        )
+        for name in ("invalid_session_fraction", "invalid_roi_fraction"):
+            value = getattr(self, name)
+            _check(
+                value is None or 0.0 <= value <= 1.0,
+                f"{name} must be in [0, 1], got {value}",
+            )
+
+    def roi_fraction(self, method: str) -> float:
+        """`invalid_roi_fraction`, or the `method`'s rule when None."""
+        if self.invalid_roi_fraction is not None:
+            return self.invalid_roi_fraction
+        return 1.0 if method == "cp" else 0.0
+
+
+def tensor_options_from_json(values: dict[str, Any]) -> TensorOptions:
+    """`TensorOptions` of a stored record; reads `max_invalid_fraction`,
+    the old name of `invalid_session_fraction`, from older records."""
+    values = dict(values)
+    if "max_invalid_fraction" in values:
+        values["invalid_session_fraction"] = values.pop("max_invalid_fraction")
+    return TensorOptions(**values)
 
 
 @dataclass(frozen=True)
@@ -373,6 +393,11 @@ def _check_fit(method: str, tensor: TensorOptions, fit: FitOptions) -> None:
     _check(
         not tensor.center or modes is None,
         "center makes the data negative; it needs non_negative_modes none",
+    )
+    _check(
+        method == "cp" or not tensor.invalid_roi_fraction,
+        "PARAFAC2 and CMF cannot impute missing entries: invalid_roi_fraction "
+        f"must be 0 or unset for {method}, got {tensor.invalid_roi_fraction}",
     )
     # Unknown extra options fail here, before `plan` saves them.
     try:
@@ -886,7 +911,6 @@ _PLANNED = {
     "ReplicabilityOptions": ReplicabilityOptions,
 }
 _NESTED = {
-    "tensor": TensorOptions,
     "fit": FitOptions,
     "distributed": DistributedOptions,
 }
@@ -918,7 +942,7 @@ def options_from_json(
         if values.get(key) is not None:
             values[key] = Path(values[key])
     values["ranks"] = tuple(values["ranks"])
-    nested = {}
+    nested: dict[str, Any] = {"tensor": tensor_options_from_json(values["tensor"])}
     for key, nested_cls in _NESTED.items():
         nested_values = dict(values[key])
         modes = nested_values.get("non_negative_modes")

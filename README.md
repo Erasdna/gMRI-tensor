@@ -110,7 +110,10 @@ slices, subjects, timepoints = (
   - `results/data/roi_signal.parquet` gets each label's median, mean, voxel counts and voxel volume.
   - `store_voxels=True` adds `voxels.parquet` and `voxels.coords.parquet`, which map every voxel back to the common template.
 - **Tensor columns:** `load_decomposition_input` turns either file into a tensor. With `roi_signal` input, each column is one label's `statistic`.
-- **Loading rules** (`load_tensor_from_parquet`): sessions with more than `max_invalid_fraction` non-finite values are dropped, and only columns finite in every kept session remain.
+- **Loading rules** (`load_tensor_from_parquet`), in order:
+  1. sessions with more than `invalid_session_fraction` non-finite values are dropped;
+  2. subjects with fewer than `min_timepoints` valid sessions are dropped;
+  3. columns non-finite in more than `invalid_roi_fraction` of the kept sessions, or in all of them, are dropped. The default 0 keeps only columns finite in every kept session; CP leaves the remaining NaNs for the fit to impute.
 
 ### Decomposition
 
@@ -148,7 +151,7 @@ weights, factors, error = run_CP_decomposition_repeated(tensor, rank=3, device=d
 - CPU fits run on TensorLy's numpy backend in float64 and return torch tensors; `GMRITENSOR_FIT_BACKEND=torch` runs them on torch instead. GPU fits always use PyTorch.
 - Tolerances default to `None`: TensorLy's own `tol`, and `1e-7` on matcouply's penalized objective (`aoadmm_loss_tolerance`). A TensorLy restart that has not converged by its `tol` is rejected; a matcouply one is kept, as matcouply returns it, with a warning.
 - PARAFAC2 supports `solver="matcouply"` (default; AO-ADMM, with constraints passed through `aoadmm_options`) or `"tensorly"` (ALS). `nn_modes` chooses which modes are non-negative (all three by default with matcouply).
-- CP non-negativity is set with `non_negative`. `allow_nan_imputation=True` fits tensors that contain NaN entries (from `load_tensor_from_parquet(..., impute_missing=True)`): it imputes them, and the error covers the observed entries only. `gmri decompose` always does this for CP.
+- CP non-negativity is set with `non_negative`. `allow_nan_imputation=True` fits tensors that contain NaN entries (from `load_tensor_from_parquet(..., invalid_roi_fraction=1.0)`): it imputes them, and the error covers the observed entries only. `gmri decompose` always does this for CP.
 - CMF uses matcouply's `cmf_aoadmm` with its own defaults (except the loss tolerance above). `nn_modes="auto"` constrains the time and label modes, and `aoadmm_options` passes penalties and solver settings.
 - PARAFAC2 and CMF raise a `UserWarning` when most restarts fail for the same reason, naming the setting to change (e.g. `max_iter`).
 

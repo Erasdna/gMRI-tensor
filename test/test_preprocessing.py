@@ -1042,8 +1042,8 @@ def test_load_tensor_from_parquet_cp_keeps_incomplete_subject_as_nan(tmp_path):
 
 
 @pytest.mark.parametrize("row_group_size", [None, 7])
-def test_load_tensor_from_parquet_max_invalid_fraction(tmp_path, row_group_size):
-    # Session ("a", 0) is 95% NaN: invalid at the 0.9 default, valid (and so
+def test_load_tensor_from_parquet_invalid_session_fraction(tmp_path, row_group_size):
+    # Session ("a", 0) is 95% NaN: invalid at the 0.5 default, valid (and so
     # vetoing its NaN columns) at 1.0. Small row groups split sessions, so
     # the fraction must be accumulated across chunks.
     labels = tuple(range(1, 21))
@@ -1059,7 +1059,7 @@ def test_load_tensor_from_parquet_max_invalid_fraction(tmp_path, row_group_size)
     np.testing.assert_array_equal(subjects, ["b"])
     np.testing.assert_array_equal(got_labels, labels)
 
-    got = load_tensor_from_parquet(path, "parafac2", max_invalid_fraction=1.0)
+    got = load_tensor_from_parquet(path, "parafac2", invalid_session_fraction=1.0)
     np.testing.assert_array_equal(got[1], ["a", "b"])
     np.testing.assert_array_equal(got[3], [20])
     _assert_matches_prepare_tensor(got, df, "parafac2")
@@ -1078,7 +1078,7 @@ def test_load_tensor_from_parquet_raises_without_surviving_data(tmp_path):
         load_tensor_from_parquet(path, "cp")
 
     with pytest.raises(ValueError, match="No subject"):
-        load_tensor_from_parquet(path, "cp", max_invalid_fraction=0.4)
+        load_tensor_from_parquet(path, "cp", invalid_session_fraction=0.4)
 
 
 def test_load_labeled_tracer_voxels_matches_per_voxel_tracer_and_voxel_volume(
@@ -1373,13 +1373,17 @@ def test_write_preprocessed_data_rejects_bad_arguments(tmp_path):
         write_preprocessed_data(args_list, tmp_path)
 
 
-def test_load_tensor_from_parquet_impute_missing_keeps_nan_entries(tmp_path):
+def test_load_tensor_from_parquet_cp_keeps_nan_entries_to_impute(tmp_path):
     # "b" misses time point 2 entirely; label 20 is NaN in one of "a"'s
     # scans, which would otherwise drop it for everyone; label 30 is never
-    # finite, so it still goes.
+    # finite, so it still goes. ("a", 1) is half NaN, so still a valid scan.
     sessions = {"a": [0, 1, 2], "b": [0, 1]}
     never_finite = {(s, t, 30) for s, tps in sessions.items() for t in tps}
-    df = make_long_df(sessions, missing={("a", 1, 20)} | never_finite)
+    df = make_long_df(
+        sessions,
+        labels=(10, 20, 30, 40),
+        missing={("a", 1, 20)} | never_finite,
+    )
     path = _write_long_df(df, tmp_path / "tracer.parquet")
 
     with pytest.warns(UserWarning, match=r"1 missing session.*\('b', 2\).*1 scattered"):
@@ -1387,31 +1391,88 @@ def test_load_tensor_from_parquet_impute_missing_keeps_nan_entries(tmp_path):
             path,
             "cp",
             min_timepoints=2,
-            impute_missing=True,
+            invalid_roi_fraction=1.0,
         )
 
     np.testing.assert_array_equal(subjects, ["a", "b"])
     np.testing.assert_array_equal(timepoints, [0, 1, 2])
-    np.testing.assert_array_equal(labels, [10, 20])
+    np.testing.assert_array_equal(labels, [10, 20, 40])
     assert np.isnan(tensor[1, 2]).all()
     assert np.isnan(tensor[0, 1, 1])
-    assert np.count_nonzero(np.isnan(tensor)) == 3
+    assert np.count_nonzero(np.isnan(tensor)) == 4
 
 
-def test_load_tensor_from_parquet_impute_missing_is_cp_only(tmp_path):
+def test_load_tensor_from_parquet_invalid_roi_fraction_is_cp_only(tmp_path):
     path = _write_long_df(make_long_df({"a": [0]}), tmp_path / "tracer.parquet")
 
-    with pytest.raises(ValueError, match="impute_missing"):
-        load_tensor_from_parquet(path, "parafac2", impute_missing=True)
+    with pytest.raises(ValueError, match="invalid_roi_fraction"):
+        load_tensor_from_parquet(path, "parafac2", invalid_roi_fraction=0.5)
+    # 0 is PARAFAC2's own rule, so it is accepted.
+    load_tensor_from_parquet(path, "parafac2", invalid_roi_fraction=0.0)
 
 
-def test_load_tensor_from_parquet_impute_missing_without_nan_is_silent(tmp_path):
+@pytest.mark.filterwarnings("ignore:load_tensor_from_parquet. imputing")
+@pytest.mark.parametrize(
+    "fraction, dropped",
+    [
+        (0.0, [20, 30, 40]),
+        (0.25, [30, 40]),
+        (0.5, [30, 40]),
+        (0.75, [40]),
+        (1.0, [40]),
+    ],
+)
+def test_load_tensor_from_parquet_invalid_roi_fraction(tmp_path, fraction, dropped):
+    # One session per subject. Label 20 is NaN in 1 of the 4 sessions, 30 in
+    # 3 and 40 in all: invalid fractions 0.25, 0.75 and 1. No session is
+    # more than half NaN, so all are kept.
+    labels = (10, 20, 30, 40, 50, 60, 70, 80)
+    missing = (
+        {("a", 0, 20)} | {(s, 0, 30) for s in "abc"} | {(s, 0, 40) for s in "abcd"}
+    )
+    df = make_long_df({s: [0] for s in "abcd"}, labels=labels, missing=missing)
+    path = _write_long_df(df, tmp_path / "tracer.parquet")
+
+    *tensor, exclusions = load_tensor_with_exclusions(
+        path,
+        "cp",
+        invalid_roi_fraction=fraction,
+    )
+
+    np.testing.assert_array_equal(
+        tensor[3],
+        [label for label in labels if label not in dropped],
+    )
+    assert exclusions.columns["label"].tolist() == dropped
+
+
+def test_invalid_roi_fraction_counts_kept_sessions_only(tmp_path):
+    # Label 20 is NaN in 2 of the 5 kept sessions (0.4). "b" misses time
+    # point 2; counted as invalid, that would make 3 of 6 (0.5).
+    df = make_long_df(
+        {"a": [0, 1, 2], "b": [0, 1]},
+        missing={("a", 0, 20), ("a", 1, 20)},
+    )
+    path = _write_long_df(df, tmp_path / "tracer.parquet")
+
+    with pytest.warns(UserWarning, match="imputing"):
+        got = load_tensor_from_parquet(
+            path,
+            "cp",
+            min_timepoints=2,
+            invalid_roi_fraction=0.45,
+        )
+
+    np.testing.assert_array_equal(got[3], [10, 20, 30])
+
+
+def test_load_tensor_from_parquet_cp_without_nan_is_silent(tmp_path):
     df = make_long_df({"a": [0, 1], "b": [0, 1]})
     path = _write_long_df(df, tmp_path / "tracer.parquet")
 
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        got = load_tensor_from_parquet(path, "cp", impute_missing=True)
+        got = load_tensor_from_parquet(path, "cp", invalid_roi_fraction=1.0)
 
     _assert_matches_prepare_tensor(got, df, "cp")
 
@@ -1452,7 +1513,7 @@ def test_excluded_subjects_reasons(tmp_path):
     df = make_long_df(
         {"a": [0, 1, 2], "b": [0, 2], "c": [0, 1, 2], "d": [0, 1]},
         labels=labels,
-        # c's session 1 is 95% NaN: invalid at the 0.9 default.
+        # c's session 1 is 95% NaN: invalid at the 0.5 default.
         missing={("c", 1, label) for label in labels[:19]},
     )
     path = _write_long_df(df, tmp_path / "tracer.parquet")
@@ -1473,7 +1534,7 @@ def test_excluded_subjects_reasons(tmp_path):
     )
     assert reasons["c"] == (
         "too few valid time points (2 of 3; needs 3): time point 1 has 95% "
-        "invalid values (more than --max-invalid-fraction 0.9)"
+        "invalid values (more than --invalid-session-fraction 0.5)"
     )
     # Short of sessions too, but only the command-line reason is given.
     assert reasons["d"] == "rejected at command line"
@@ -1576,7 +1637,7 @@ def test_excluded_columns_name_the_scans_behind_each_dropped_label(tmp_path):
         [30, 1, 1, "a t=1"],
     ]
     # CP keeps the columns finite somewhere and imputes the rest.
-    *_, imputed = load_tensor_with_exclusions(path, "cp", impute_missing=True)
+    *_, imputed = load_tensor_with_exclusions(path, "cp", invalid_roi_fraction=1.0)
     assert imputed.columns.empty
 
 

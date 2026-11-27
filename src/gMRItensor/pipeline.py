@@ -83,6 +83,7 @@ from gMRItensor.options import ReplicabilityOptions
 from gMRItensor.options import RUNNER_METHODS
 from gMRItensor.options import StatisticsPlotOptions
 from gMRItensor.options import SubjectStatisticsOptions
+from gMRItensor.options import tensor_options_from_json
 from gMRItensor.options import TensorOptions
 from gMRItensor.outliers import data_slices
 from gMRItensor.outliers import FLAG_COLUMNS
@@ -853,9 +854,9 @@ def load_decomposition_input(
     `roi_signal.parquet` gives one column per label (its `statistic`);
     `voxels.parquet` one column per voxel, with the voxel coordinates.
     Optionally centered and/or scaled per column over all subjects and time
-    points. CP keeps NaN for missing sessions and scattered invalid values
-    (see `load_tensor_from_parquet`'s `impute_missing`), and the fit imputes
-    them.
+    points. CP keeps NaN for missing sessions and for the invalid values of
+    the columns it keeps (`TensorOptions.roi_fraction`; see
+    `load_tensor_with_exclusions`), and the fit imputes them.
     """
     _require(path, "preprocess")
     kind = read_signal_metadata(path).get("kind")
@@ -879,8 +880,8 @@ def load_decomposition_input(
         source,
         "cp" if method == "cp" else "parafac2",
         min_timepoints=tensor.min_timepoints,
-        max_invalid_fraction=tensor.max_invalid_fraction,
-        impute_missing=method == "cp",
+        invalid_session_fraction=tensor.invalid_session_fraction,
+        invalid_roi_fraction=tensor.roi_fraction(method),
         exclude_subjects=tensor.exclude_subjects,
     )
     mean = std = None
@@ -1010,10 +1011,15 @@ def settings_fingerprint(options: DecompositionOptions | ReplicabilityOptions) -
         if key not in _RUNTIME_FIT_EXTRAS
     }
     values["fit"] = fit
-    if not values["tensor"]["exclude_subjects"]:
-        # Left out while empty: stores fitted before the option existed
-        # keep their fingerprint.
-        del values["tensor"]["exclude_subjects"]
+    tensor = values["tensor"]
+    # Stores fitted before these options existed keep their fingerprint:
+    # unset or empty, they are left out, and the session fraction is hashed
+    # under its old name.
+    if not tensor["exclude_subjects"]:
+        del tensor["exclude_subjects"]
+    if tensor["invalid_roi_fraction"] is None:
+        del tensor["invalid_roi_fraction"]
+    tensor["max_invalid_fraction"] = tensor.pop("invalid_session_fraction")
     text = json.dumps(values, sort_keys=True, default=str)
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
@@ -1995,7 +2001,7 @@ def load_model_data(
     data = load_decomposition_input(
         path,
         saved.method,
-        TensorOptions(**record["tensor"]),
+        tensor_options_from_json(record["tensor"]),
         record["statistic"],
     )
     fields = {

@@ -16,6 +16,7 @@ from gMRItensor.options import PreprocessingOptions
 from gMRItensor.options import ReplicabilityOptions
 from gMRItensor.options import StatisticsPlotOptions
 from gMRItensor.options import SubjectStatisticsOptions
+from gMRItensor.options import tensor_options_from_json
 from gMRItensor.options import TensorOptions
 
 
@@ -169,7 +170,22 @@ def test_unknown_fit_option_fails_before_fitting(method: str) -> None:
         (lambda: FitOptions(tolerance=-1.0), "tolerance"),
         (lambda: FitOptions(extra={"nn_modes": (0,)}), "nn_modes"),
         (lambda: FitOptions(solver="other"), "solver"),  # type: ignore[arg-type]
-        (lambda: TensorOptions(max_invalid_fraction=1.5), "max_invalid_fraction"),
+        (
+            lambda: TensorOptions(invalid_session_fraction=1.5),
+            "invalid_session_fraction",
+        ),
+        (lambda: TensorOptions(invalid_roi_fraction=-0.1), "invalid_roi_fraction"),
+        (
+            lambda: _decomposition(tensor=TensorOptions(invalid_roi_fraction=0.5)),
+            "invalid_roi_fraction",
+        ),
+        (
+            lambda: _decomposition(
+                method="cmf",
+                tensor=TensorOptions(invalid_roi_fraction=0.5),
+            ),
+            "invalid_roi_fraction",
+        ),
         (lambda: _decomposition(ranks=()), "ranks"),
         (lambda: _decomposition(method="tucker"), "method"),
         (lambda: _decomposition(statistic="max"), "statistic"),
@@ -335,11 +351,37 @@ def test_exclude_subjects_are_sorted_unique_ids() -> None:
         TensorOptions(exclude_subjects=("sub-03", " "))
 
 
+def test_invalid_roi_fraction_defaults_to_the_method_rule() -> None:
+    assert TensorOptions().invalid_roi_fraction is None
+    assert TensorOptions().invalid_session_fraction == 0.5
+    cp = _decomposition(method="cp", tensor=TensorOptions(invalid_roi_fraction=0.5))
+    assert cp.tensor.invalid_roi_fraction == 0.5
+    # 0 is the PARAFAC2/CMF rule, so it is accepted.
+    _decomposition(tensor=TensorOptions(invalid_roi_fraction=0.0))
+
+
+def test_options_from_json_reads_the_old_session_fraction_key() -> None:
+    data = options_to_json(_decomposition())
+    tensor = data["options"]["tensor"]
+    del tensor["invalid_session_fraction"], tensor["invalid_roi_fraction"]
+    tensor["max_invalid_fraction"] = 0.9
+
+    back = options_from_json(data)
+
+    assert back.tensor == TensorOptions(invalid_session_fraction=0.9)
+    assert tensor_options_from_json(tensor) == back.tensor
+
+
 def test_options_json_round_trip() -> None:
     options = _decomposition(
         ranks=(2, 3),
-        tensor=TensorOptions(min_timepoints=2, exclude_subjects=("sub-03",)),
-        fit=FitOptions(non_negative_modes=(0, 2), extra={"progress_bar": True}),
+        method="cp",
+        tensor=TensorOptions(
+            min_timepoints=2,
+            invalid_roi_fraction=0.25,
+            exclude_subjects=("sub-03",),
+        ),
+        fit=FitOptions(non_negative_modes=(0, 1, 2), extra={"progress_bar": True}),
     )
 
     back = options_from_json(options_to_json(options))

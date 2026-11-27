@@ -269,18 +269,25 @@ def _add_fit_arguments(
         help="subtract each column's mean (needs --non-negative-modes none)",
     )
     tensor.add_argument(
-        "--min-timepoints",
-        type=int,
-        help="minimum valid time points per subject (default: all); CP imputes "
-        "the missing ones, PARAFAC2/CMF fit shorter time courses",
+        "--invalid-session-fraction",
+        type=float,
+        default=0.5,
+        help="step 1: treat a scan with a larger fraction of invalid ROIs (or "
+        "voxels) as missing (default: 0.5)",
     )
     tensor.add_argument(
-        "--max-invalid-fraction",
+        "--min-timepoints",
+        type=int,
+        help="step 2: minimum valid time points per subject (default: all); CP "
+        "imputes the missing ones, PARAFAC2/CMF fit shorter time courses",
+    )
+    tensor.add_argument(
+        "--invalid-roi-fraction",
         type=float,
-        default=0.9,
-        help="treat scans with a larger non-finite fraction as missing; CP "
-        "imputes the other non-finite values, PARAFAC2/CMF drop their columns "
-        "(default: 0.9)",
+        help="step 3: over the kept subjects' valid scans, drop an ROI (or voxel) "
+        "invalid in a larger fraction of them, or in all; CP imputes the "
+        "invalid entries it keeps. 0 drops any ROI with an invalid entry "
+        "(default: 1 for CP; PARAFAC2/CMF cannot impute and allow only 0)",
     )
     tensor.add_argument(
         "--exclude-subjects",
@@ -1049,7 +1056,8 @@ def _fit_settings(args: argparse.Namespace) -> dict[str, Any]:
             scale=not args.no_scale,
             center=args.center,
             min_timepoints=args.min_timepoints,
-            max_invalid_fraction=args.max_invalid_fraction,
+            invalid_session_fraction=args.invalid_session_fraction,
+            invalid_roi_fraction=args.invalid_roi_fraction,
             exclude_subjects=tuple(args.exclude_subjects),
         ),
         "fit": FitOptions(

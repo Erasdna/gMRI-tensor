@@ -1127,13 +1127,14 @@ def _scan_tracer_parquet(
     parquet_file: pq.ParquetFile,
     group_filtering: tuple[str, str] | None,
     sessions: set[tuple[str, int]],
-    any_finite: bool = False,
+    invalid_fraction: float = 0.0,
 ) -> tuple[np.ndarray, pd.DataFrame]:
-    """Sorted keys finite in every one of `sessions`, and the dropped ones.
+    """Sorted keys valid in enough of `sessions`, and the dropped ones.
 
-    The columns with a finite value in every session of `sessions`; chunks
-    of other sessions are ignored. `any_finite` keeps the keys finite in at
-    least one of `sessions` instead. The second value lists the dropped
+    A column is kept if it is non-finite or missing in at most
+    `invalid_fraction` of `sessions` and finite in at least one; chunks of
+    other sessions are ignored. 0 (default) keeps the columns finite in
+    every session, 1 those finite in any. The second value lists the dropped
     columns per label (`EXCLUDED_COLUMN_COLUMNS`), with the sessions in
     which they were non-finite or missing; it is built from per-(session,
     label) counts, so it stays small for voxel input.
@@ -1171,7 +1172,8 @@ def _scan_tracer_parquet(
             for label, n in zip(*np.unique(chunk_labels, return_counts=True)):
                 counter[session + (int(label),)] += int(n)
 
-    valid = keys if any_finite else keys[finite_count == len(sessions)]
+    max_invalid = np.floor(invalid_fraction * len(sessions) + 1e-9)
+    valid = keys[len(sessions) - finite_count <= max_invalid]
     seen_labels, n_columns = np.unique(seen >> _KEY_SHIFT, return_counts=True)
     columns_of = dict(zip(seen_labels.tolist(), n_columns.tolist()))
     dropped_labels, n_dropped = np.unique(
@@ -1237,7 +1239,7 @@ REJECTED_AT_COMMAND_LINE = "rejected at command line"
 
 def _judge_subjects(
     invalid_fraction: dict[tuple[str, int], float],
-    max_invalid_fraction: float,
+    invalid_session_fraction: float,
     min_timepoints: int | None,
     exclude_subjects: Sequence[str],
 ) -> tuple[dict[str, np.ndarray], pd.DataFrame]:
@@ -1246,7 +1248,7 @@ def _judge_subjects(
     `exclude_subjects` are left out first (`REJECTED_AT_COMMAND_LINE`), so
     they decide neither the study's time points nor the default
     `min_timepoints` (all of them). A session with more than
-    `max_invalid_fraction` non-finite values is not valid; a subject with
+    `invalid_session_fraction` non-finite values is not valid; a subject with
     fewer than `min_timepoints` valid sessions is left out, its reason
     naming each missing or invalid time point. Notes go to stderr, so the
     stdout of `plan` stays the job count.
@@ -1278,18 +1280,18 @@ def _judge_subjects(
         (subject, time_point, round(fraction, 3))
         for subject, fractions in sessions.items()
         for time_point, fraction in fractions.items()
-        if fraction > max_invalid_fraction
+        if fraction > invalid_session_fraction
     ]
     if invalid_sessions:
         print(
             f"load_tensor_from_parquet: dropped {len(invalid_sessions)} session(s) "
-            f"with more than {max_invalid_fraction:.0%} invalid values "
+            f"with more than {invalid_session_fraction:.0%} invalid values "
             f"(subject, time_point, fraction): {invalid_sessions}",
             file=sys.stderr,
         )
 
     valid = {
-        subject: [t for t, f in fractions.items() if f <= max_invalid_fraction]
+        subject: [t for t, f in fractions.items() if f <= invalid_session_fraction]
         for subject, fractions in sessions.items()
     }
     study = sorted({t for fractions in sessions.values() for t in fractions})
@@ -1310,7 +1312,7 @@ def _judge_subjects(
             f"time point {t} missing"
             if t not in sessions[subject]
             else f"time point {t} has {sessions[subject][t]:.0%} invalid values "
-            f"(more than --max-invalid-fraction {max_invalid_fraction:g})"
+            f"(more than --invalid-session-fraction {invalid_session_fraction:g})"
             for t in study
             if t not in time_points
         ]
@@ -1328,7 +1330,7 @@ def _judge_subjects(
     if not kept:
         raise ValueError(
             f"No subject has {required} valid time points; lower min_timepoints "
-            "or raise max_invalid_fraction",
+            "or raise invalid_session_fraction",
         )
     excluded = pd.DataFrame(sorted(reasons.items()), columns=EXCLUDED_COLUMNS)
     return kept, excluded
@@ -1339,9 +1341,9 @@ def load_tensor_from_parquet(
     model: Literal["cp", "parafac2"],
     group_filtering: tuple[str, str] | None = None,
     min_timepoints: int | None = None,
-    max_invalid_fraction: float = 0.9,
+    invalid_session_fraction: float = 0.5,
     dtype: npt.DTypeLike = np.float32,
-    impute_missing: bool = False,
+    invalid_roi_fraction: float = 0.0,
     exclude_subjects: Sequence[str] = (),
 ) -> TensorParts:
     """The subject x time x label tensor of a long-format tracer parquet:
@@ -1351,9 +1353,9 @@ def load_tensor_from_parquet(
         model,
         group_filtering,
         min_timepoints,
-        max_invalid_fraction,
+        invalid_session_fraction,
         dtype,
-        impute_missing,
+        invalid_roi_fraction,
         exclude_subjects,
     )
     return cast(TensorParts, tuple(parts))
@@ -1364,9 +1366,9 @@ def load_tensor_with_exclusions(
     model: Literal["cp", "parafac2"],
     group_filtering: tuple[str, str] | None = None,
     min_timepoints: int | None = None,
-    max_invalid_fraction: float = 0.9,
+    invalid_session_fraction: float = 0.5,
     dtype: npt.DTypeLike = np.float32,
-    impute_missing: bool = False,
+    invalid_roi_fraction: float = 0.0,
     exclude_subjects: Sequence[str] = (),
 ) -> tuple[
     np.ndarray | list[np.ndarray],
@@ -1389,16 +1391,18 @@ def load_tensor_with_exclusions(
     sorted; subjects sort as text and each subject's time points
     numerically.
 
-    Sessions are judged before columns: a `(subject, time_point)` session
-    whose non-finite fraction exceeds `max_invalid_fraction` is treated as
-    unobserved, so one corrupt scan cannot veto every column. Subjects are
-    then kept by their number of valid sessions, and only the kept sessions
-    decide which columns are finite everywhere: a column is dropped only if
-    it is non-finite in a kept session, so a dropped subject cannot veto it.
+    Three steps, in this order:
 
-    `impute_missing` (`"cp"` only) relaxes the column rule: a column is kept
-    if it is finite in at least one kept session, and its other entries stay
-    NaN, as do the kept subjects' missing sessions, for
+    1. Sessions: a `(subject, time_point)` session whose non-finite fraction
+       exceeds `invalid_session_fraction` is treated as unobserved, so one
+       corrupt scan cannot veto every column.
+    2. Subjects: kept by their number of valid sessions (`min_timepoints`).
+    3. Columns: only the kept sessions decide. A column is dropped if it is
+       non-finite in more than `invalid_roi_fraction` of them, or in all of
+       them, so a dropped subject or session cannot veto it.
+
+    With `invalid_roi_fraction` > 0 (`"cp"` only), the remaining non-finite
+    entries stay NaN, as do the kept subjects' missing sessions, for
     `run_CP_decomposition_repeated(allow_nan_imputation=True)` to impute. A
     `UserWarning` gives how many sessions and scattered entries that is.
 
@@ -1420,13 +1424,15 @@ def load_tensor_with_exclusions(
         `"parafac2"` only complete subjects. For `"cp"`, a lower value keeps
         incomplete subjects with NaN rows, for
         `run_CP_decomposition_repeated(allow_nan_imputation=True)`.
-    max_invalid_fraction : float, optional
-        Sessions with a larger non-finite fraction are dropped. Default 0.9.
+    invalid_session_fraction : float, optional
+        Sessions with a larger non-finite fraction are dropped. Default 0.5.
     dtype : npt.DTypeLike, optional
         Output dtype. float32 by default, halving memory versus float64.
-    impute_missing : bool, optional
-        Keep the NaN entries of the `"cp"` tensor for imputation rather than
-        dropping their columns (see above). Default False.
+    invalid_roi_fraction : float, optional
+        Largest fraction of kept sessions in which a column may be
+        non-finite; its NaN entries are kept for imputation (see above).
+        0 (default) drops every column with a non-finite entry, 1 only
+        those never finite. Above 0 for `"cp"` only.
     exclude_subjects : Sequence[str], optional
         Subjects to leave out, as if their rows were not in the file: they
         decide neither the time points nor the columns. An id not in the
@@ -1444,8 +1450,11 @@ def load_tensor_with_exclusions(
     """
     if model not in ("cp", "parafac2"):
         raise ValueError(f"model must be 'cp' or 'parafac2', got {model!r}")
-    if impute_missing and model != "cp":
-        raise ValueError("impute_missing applies to model='cp' only")
+    if invalid_roi_fraction > 0 and model != "cp":
+        raise ValueError(
+            "invalid_roi_fraction above 0 applies to model='cp' only: PARAFAC2 "
+            "cannot impute missing entries",
+        )
 
     parquet_file = pq.ParquetFile(path, read_dictionary=["subject"])
     invalid_fraction = _invalid_fraction_per_session(parquet_file, group_filtering)
@@ -1454,7 +1463,7 @@ def load_tensor_with_exclusions(
 
     kept_sessions, excluded = _judge_subjects(
         invalid_fraction,
-        max_invalid_fraction,
+        invalid_session_fraction,
         min_timepoints,
         exclude_subjects,
     )
@@ -1470,15 +1479,14 @@ def load_tensor_with_exclusions(
         parquet_file,
         group_filtering,
         sessions,
-        any_finite=impute_missing,
+        invalid_roi_fraction,
     )
     exclusions = Exclusions(excluded, dropped_columns)
     if len(valid_keys) == 0:
         raise ValueError(
-            "No column is finite in any kept session"
-            if impute_missing
-            else "No column is finite in every kept session; lower "
-            "max_invalid_fraction to drop more sessions",
+            f"No column is non-finite in at most {invalid_roi_fraction:g} of the "
+            "kept sessions; raise invalid_roi_fraction (CP) or lower "
+            "invalid_session_fraction to drop more sessions",
         )
 
     all_timepoints = np.array(
@@ -1527,7 +1535,7 @@ def load_tensor_with_exclusions(
             previous_keys = chunk.keys
         target_row(chunk.subject, chunk.time_point)[positions] = chunk.values[kept]
 
-    if impute_missing:
+    if model == "cp":
         _warn_imputed_entries(tensor, subjects, all_timepoints, sessions)
 
     labels = (valid_keys >> _KEY_SHIFT).astype(int)

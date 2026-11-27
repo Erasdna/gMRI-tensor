@@ -558,22 +558,48 @@ def test_exclude_subjects_rejects_unknown_ids_before_writing(
 
 
 def test_fingerprint_unchanged_without_exclusions() -> None:
-    """Stores fitted before `exclude_subjects` existed stay valid: the
-    default leaves the fingerprint as it was (value from before the
-    option), and an exclusion changes it."""
+    """Stores fitted before `exclude_subjects`, `invalid_session_fraction`
+    and `invalid_roi_fraction` existed stay valid: the old settings give
+    the fingerprint as it was (value from before these options), and an
+    exclusion changes it."""
     options = DecompositionOptions(
         input=Path("/data/roi_signal.parquet"),
         output_dir=Path("/out"),
         method="parafac2",
         ranks=(2,),
+        tensor=TensorOptions(invalid_session_fraction=0.9),
     )
     excluded = dataclasses.replace(
         options,
-        tensor=TensorOptions(exclude_subjects=("sub-01",)),
+        tensor=TensorOptions(
+            invalid_session_fraction=0.9,
+            exclude_subjects=("sub-01",),
+        ),
     )
 
     assert pipeline.settings_fingerprint(options) == "40cd606578e8cc98"
     assert pipeline.settings_fingerprint(excluded) != "40cd606578e8cc98"
+
+
+@pytest.mark.parametrize(
+    "tensor",
+    [
+        TensorOptions(),
+        TensorOptions(invalid_session_fraction=0.9, invalid_roi_fraction=0.0),
+    ],
+)
+def test_fingerprint_follows_the_missing_data_thresholds(tensor: TensorOptions) -> None:
+    """A store fitted with other thresholds is refused: the new session
+    default (0.5), or an explicit ROI threshold."""
+    options = DecompositionOptions(
+        input=Path("/data/roi_signal.parquet"),
+        output_dir=Path("/out"),
+        method="parafac2",
+        ranks=(2,),
+        tensor=tensor,
+    )
+
+    assert pipeline.settings_fingerprint(options) != "40cd606578e8cc98"
 
 
 def test_distributed_decomposition_with_exclusions(
@@ -827,6 +853,38 @@ def test_cp_imputes_a_missing_session(synthetic_study: Any) -> None:
     for factor in (saved.subject_mode, saved.time_mode, saved.label_mode):
         assert np.isfinite(factor).all()
     assert np.isfinite(saved.error)
+
+
+def test_invalid_roi_fraction_decides_a_scattered_nan_label(
+    synthetic_study: Any,
+) -> None:
+    # Regression test: label 10 is NaN in one scan. CP keeps it by default
+    # and imputes the entry; at --invalid-roi-fraction 0 it goes, as it
+    # always does for PARAFAC2.
+    results = preprocess(synthetic_study)
+    path = results / "data" / "roi_signal.parquet"
+
+    def plant(signal: pd.DataFrame) -> pd.DataFrame:
+        scan = (signal["subject"] == "sub-02") & (signal["time_point"] == 24)
+        signal.loc[scan & (signal["label"] == 10), "median"] = np.nan
+        return signal
+
+    _edit_roi_signal(path, plant)
+
+    with pytest.warns(UserWarning, match="1 scattered"):
+        cp = pipeline.load_decomposition_input(path, "cp", TensorOptions())
+    strict = pipeline.load_decomposition_input(
+        path,
+        "cp",
+        TensorOptions(invalid_roi_fraction=0.0),
+    )
+    parafac2 = pipeline.load_decomposition_input(path, "parafac2", TensorOptions())
+
+    assert 10 in cp.labels
+    assert 10 not in strict.labels
+    assert 10 not in parafac2.labels
+    np.testing.assert_array_equal(strict.labels, parafac2.labels)
+    assert not torch.isnan(strict.data).any()
 
 
 def test_parafac2_keeps_a_shorter_slice_for_a_missing_session(
