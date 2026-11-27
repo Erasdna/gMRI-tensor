@@ -26,6 +26,7 @@ from gMRItensor.plotting.utils import JOURNAL_WIDTHS
 from gMRItensor.preprocessing import SIGNAL_TYPES
 from gMRItensor.roi_groups import get_roi_presets
 from gMRItensor.roi_groups import parse_region
+from gMRItensor.subject_statistics import MAX_COMBINATION_COMPONENTS
 
 #: Statistics `gmri plot statistics` can compute per ROI.
 STATISTICS = (
@@ -690,8 +691,68 @@ class DecompositionPlotOptions:
         return tuple(part for part in DECOMPOSITION_PARTS if part in chosen)
 
 
+class _StatisticsColumns:
+    """The variable columns of `gmri stats univariate` and `multivariate`."""
+
+    primary_categorical: tuple[str, ...]
+    primary_numerical: tuple[str, ...]
+    clinical_categorical: tuple[str, ...]
+    clinical_numerical: tuple[str, ...]
+
+    @property
+    def primary(self) -> tuple[str, ...]:
+        return self.primary_categorical + self.primary_numerical
+
+    @property
+    def clinical(self) -> tuple[str, ...]:
+        return self.clinical_categorical + self.clinical_numerical
+
+    @property
+    def categorical(self) -> tuple[str, ...]:
+        return self.primary_categorical + self.clinical_categorical
+
+    def _flags(self) -> dict[str, tuple[str, ...]]:
+        return {
+            "--primary-categorical": self.primary_categorical,
+            "--primary-numerical": self.primary_numerical,
+            "--clinical-categorical": self.clinical_categorical,
+            "--clinical-numerical": self.clinical_numerical,
+        }
+
+    def _check_columns(self, n_permutations: int, alpha: float) -> None:
+        """Checks that need no file: every column named once, at least one
+        primary column, enough permutations, alpha in (0, 1)."""
+        named = [column for columns in self._flags().values() for column in columns]
+        repeated = sorted({column for column in named if named.count(column) > 1})
+        _check(bool(self.primary), "at least one primary column is needed")
+        _check(not repeated, f"columns named more than once: {repeated}")
+        _check(
+            "subjects" not in named,
+            "'subjects' is the subject id column, not a variable",
+        )
+        _check(
+            n_permutations >= 100,
+            f"n_permutations must be >= 100, got {n_permutations}",
+        )
+        _check(0 < alpha < 1, f"alpha must be in (0, 1), got {alpha}")
+
+    def _check_files(self, model: Path, subject_info: Path, prefix: str) -> None:
+        """The table prefix, the model file, and every column in the
+        subject info."""
+        _check_subject_prefix(prefix)
+        _require_file(resolve_model(model)[0], "model")
+        _check_subject_columns(
+            subject_info,
+            {
+                column: flag
+                for flag, columns in self._flags().items()
+                for column in columns
+            },
+        )
+
+
 @dataclass(frozen=True)
-class SubjectStatisticsOptions:
+class SubjectStatisticsOptions(_StatisticsColumns):
     """`gmri stats`: covariate-adjusted tests of one model's subject
     coefficients.
 
@@ -721,38 +782,8 @@ class SubjectStatisticsOptions:
     alpha: float = 0.05
     subject_prefix: str = ""
 
-    @property
-    def primary(self) -> tuple[str, ...]:
-        return self.primary_categorical + self.primary_numerical
-
-    @property
-    def clinical(self) -> tuple[str, ...]:
-        return self.clinical_categorical + self.clinical_numerical
-
-    @property
-    def categorical(self) -> tuple[str, ...]:
-        return self.primary_categorical + self.clinical_categorical
-
     def __post_init__(self) -> None:
-        flags = {
-            "--primary-categorical": self.primary_categorical,
-            "--primary-numerical": self.primary_numerical,
-            "--clinical-categorical": self.clinical_categorical,
-            "--clinical-numerical": self.clinical_numerical,
-        }
-        named = [column for columns in flags.values() for column in columns]
-        repeated = sorted({column for column in named if named.count(column) > 1})
-        _check(bool(self.primary), "at least one primary column is needed")
-        _check(not repeated, f"columns named more than once: {repeated}")
-        _check(
-            "subjects" not in named,
-            "'subjects' is the subject id column, not a variable",
-        )
-        _check(
-            self.n_permutations >= 100,
-            f"n_permutations must be >= 100, got {self.n_permutations}",
-        )
-        _check(0 < self.alpha < 1, f"alpha must be in (0, 1), got {self.alpha}")
+        self._check_columns(self.n_permutations, self.alpha)
         for clinical, primary in self.interactions:
             _check(
                 clinical in self.clinical_numerical,
@@ -768,12 +799,53 @@ class SubjectStatisticsOptions:
             len(set(self.interactions)) == len(self.interactions),
             "--interaction pairs named more than once",
         )
-        _check_subject_prefix(self.subject_prefix)
-        _require_file(resolve_model(self.model)[0], "model")
-        _check_subject_columns(
-            self.subject_info,
-            {column: flag for flag, columns in flags.items() for column in columns},
-        )
+        self._check_files(self.model, self.subject_info, self.subject_prefix)
+
+
+@dataclass(frozen=True)
+class MultivariateStatisticsOptions(_StatisticsColumns):
+    """`gmri stats multivariate`: each primary and clinical column, adjusted
+    as in `SubjectStatisticsOptions`, against every combination of the
+    model's `components` (1-based; default all of them, 2 to
+    `MAX_COMBINATION_COMPONENTS`) (`subject_statistics.primary_combinations`).
+
+    p-values come from `n_permutations` Freedman-Lane permutations drawn
+    from `seed`. `alpha` is the level of the Benjamini-Yekutieli selection
+    of variables and of the closed testing within the selected ones
+    (`subject_statistics.add_family_selection`). A `subject_prefix` is
+    prepended to the table names as `<prefix>_`.
+    """
+
+    model: Path
+    subject_info: Path
+    output_dir: Path
+    primary_categorical: tuple[str, ...] = ()
+    primary_numerical: tuple[str, ...] = ()
+    clinical_categorical: tuple[str, ...] = ()
+    clinical_numerical: tuple[str, ...] = ()
+    components: tuple[int, ...] = ()
+    n_permutations: int = 10000
+    seed: int = 0
+    alpha: float = 0.05
+    subject_prefix: str = ""
+
+    def __post_init__(self) -> None:
+        self._check_columns(self.n_permutations, self.alpha)
+        if self.components:
+            repeated = sorted(
+                {c for c in self.components if self.components.count(c) > 1},
+            )
+            _check(not repeated, f"--components named more than once: {repeated}")
+            _check(
+                min(self.components) >= 1,
+                f"--components must be >= 1, got {list(self.components)}",
+            )
+            _check(
+                2 <= len(self.components) <= MAX_COMBINATION_COMPONENTS,
+                f"--components takes 2 to {MAX_COMBINATION_COMPONENTS} components, "
+                f"got {len(self.components)}",
+            )
+        self._check_files(self.model, self.subject_info, self.subject_prefix)
 
 
 @dataclass(frozen=True)

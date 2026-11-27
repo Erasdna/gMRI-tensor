@@ -9,6 +9,7 @@ from gMRItensor.options import DecompositionOptions
 from gMRItensor.options import DecompositionPlotOptions
 from gMRItensor.options import FitOptions
 from gMRItensor.options import GroupMapPlotOptions
+from gMRItensor.options import MultivariateStatisticsOptions
 from gMRItensor.options import options_from_json
 from gMRItensor.options import options_to_json
 from gMRItensor.options import OverviewPlotOptions
@@ -584,6 +585,58 @@ def test_subject_statistics_options(tmp_path: Path) -> None:
             **columns,
             interactions=(("age", "diagnosis"), ("age", "diagnosis")),
         )
+
+
+def test_multivariate_statistics_options(tmp_path: Path) -> None:
+    model = tmp_path / "cp_rank_3.h5"
+    model.touch()
+    common: dict[str, Any] = {
+        "model": model,
+        "subject_info": _subject_info(tmp_path),
+        "output_dir": tmp_path,
+        "primary_categorical": ("diagnosis",),
+    }
+
+    options = MultivariateStatisticsOptions(
+        **common,
+        primary_numerical=("age",),
+        components=(1, 3),
+    )
+    assert options.primary == ("diagnosis", "age")
+    assert options.categorical == ("diagnosis",)
+    assert options.components == (1, 3)
+    assert MultivariateStatisticsOptions(**common).components == ()
+    for components, match in [
+        ((1, 1), "more than once"),
+        ((0, 2), ">= 1"),
+        ((2,), "2 to 8"),
+        (tuple(range(1, 10)), "2 to 8"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            MultivariateStatisticsOptions(**common, components=components)
+
+    # The checks shared with `gmri stats`.
+    with pytest.raises(ValueError, match="at least one primary"):
+        MultivariateStatisticsOptions(
+            **dict(common, primary_categorical=()),
+            clinical_numerical=("age",),
+        )
+    with pytest.raises(ValueError, match=r"more than once: \['age'\]"):
+        MultivariateStatisticsOptions(
+            **common,
+            primary_numerical=("age",),
+            clinical_numerical=("age",),
+        )
+    with pytest.raises(ValueError, match="'egfr' \\(--clinical-numerical\\)"):
+        MultivariateStatisticsOptions(**common, clinical_numerical=("egfr",))
+    with pytest.raises(ValueError, match="n_permutations"):
+        MultivariateStatisticsOptions(**common, n_permutations=10)
+    with pytest.raises(ValueError, match="alpha"):
+        MultivariateStatisticsOptions(**common, alpha=1.0)
+    with pytest.raises(ValueError, match="subject_prefix"):
+        MultivariateStatisticsOptions(**common, subject_prefix="a/b")
+    with pytest.raises(FileNotFoundError, match="model"):
+        MultivariateStatisticsOptions(**dict(common, model=tmp_path / "missing.h5"))
 
 
 def _h5_model(path: Path, method: str) -> Path:

@@ -9,12 +9,12 @@
 | `gmri decompose run\|plan\|collect` | `roi_signal.parquet` or `voxels.parquet` | one directory per model, `<method>_rank_<r>/` (`model.h5`, `decompose.json`, `excluded_subjects.csv`, `excluded_columns.csv`), `fits.csv`, the restarts and their reproducibility in `<store>/<method>_rank_<r>/` |
 | `gmri replicability run\|plan\|collect` | the same, plus the subject info CSV with `--stratify-by` | `replicability.csv`, `excluded_subjects.csv`, `excluded_columns.csv` |
 | `gmri plot decomposition` | a model directory, subject info CSV, optionally a segmentation; for `--outliers`, the data the model was fitted to | `<output-dir>/figures/decomposition/` |
-| `gmri stats` | a model directory, subject info CSV | `<output-dir>/statistics/` |
+| `gmri stats [univariate \| multivariate]` | a model directory, subject info CSV | `<output-dir>/statistics/` |
 | `gmri predict` | a PARAFAC2 or CMF model directory, subject info CSV | `<output-dir>/statistics/` |
 | `gmri plot group-maps` | `roi_signal.parquet` (plus a segmentation) or `voxels.parquet`, subject info CSV | `<output-dir>/figures/group_maps/` |
 | `gmri plot reproducibility` | a `reproducibility.csv` | the figure, next to the CSV or at `--output` |
 
-- **Provenance:** every command records its settings and the package version as JSON, with absolute paths: `preprocess.json`, `plot_statistics.json`, `replicability.json`, `plot_decomposition.json`, `stats.json`, `predict.json` and `plot_group_maps.json` in `<output-dir>`, and each model's `decompose.json` in its own directory. `plan` saves `plan.json` instead; `run --job` and `plot reproducibility` write none.
+- **Provenance:** every command records its settings and the package version as JSON, with absolute paths: `preprocess.json`, `plot_statistics.json`, `replicability.json`, `plot_decomposition.json`, `stats.json`, `stats_multivariate.json`, `predict.json` and `plot_group_maps.json` in `<output-dir>`, and each model's `decompose.json` in its own directory. `plan` saves `plan.json` instead; `run --job` and `plot reproducibility` write none.
 - **Errors:** an invalid argument or a missing input stops the command before it writes anything. The command prints a one-line message and exits with code 2.
 - **Arguments:** flags must be written out in full; abbreviations such as `--tol` are refused. An argument that would have no effect in its combination (e.g. `--splits` with `--engine halfhalf`) is an error rather than being ignored.
 
@@ -412,6 +412,11 @@ between groups, or go along with a clinical measurement, once the primary
 variables are accounted for? **[subject-statistics.md](subject-statistics.md)
 explains every output column and how to read the tables.**
 
+`gmri stats` has two actions. `gmri stats univariate`, the default when no
+action is given, tests each component on its own and is described here.
+[`gmri stats multivariate`](#gmri-stats-multivariate) tests each variable
+against every combination of components.
+
 | Argument | Default | Meaning |
 |---|---|---|
 | `--model` | required | A model directory `<method>_rank_<r>/` from `gmri decompose` (or its `model.h5`). The coefficients are those of `<model>__subject_coefficients.csv`. |
@@ -430,6 +435,49 @@ explains every output column and how to read the tables.**
 - **Tests:** p-values come from Freedman–Lane permutations of the partial F statistic (Freedman & Lane 1983; Winkler et al. 2014). Benjamini–Hochberg correction is applied over all components and variables of each table, with the primary and clinical tables corrected separately. The permutations assume comparable residuals between subjects; strongly unequal group variances combined with very unequal group sizes make p-values somewhat liberal.
 - **Reading the tables:** primary rows are total effects given the other primary variables. Clinical rows are the association *beyond* the primary variables. Adjusting for diagnosis can absorb a clinical variable that is itself a consequence of the disease, and a high `vif` flags this.
 - **Terminal output:** the significant rows of each table, and every `note`.
+
+### `gmri stats multivariate`
+
+```bash
+gmri stats multivariate --model results/cmf/cmf_rank_3 --subject-info subjects.csv --output-dir results \
+    --primary-categorical diagnosis sex --primary-numerical age \
+    [--clinical-categorical apoe] [--clinical-numerical egfr psqi] [--components 1 2 3] \
+    [--subject-prefix clinical]
+```
+
+Each variable, adjusted as in `gmri stats`, against every combination of
+components jointly: does the variable go along with components 1 and 2
+taken together? **[subject-statistics-multivariate.md](subject-statistics-multivariate.md)
+explains the test, how to read a combination, and every output column.**
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `--model` | required | As in `gmri stats`: a model directory `<method>_rank_<r>/` (or its `model.h5`), with the coefficients of `<model>__subject_coefficients.csv`. |
+| `--subject-info`, `--output-dir` | required | As in `gmri stats`. Writes `statistics/<model>__subject_stats_multivariate_primary.csv` and, with clinical columns, `statistics/<model>__subject_stats_multivariate_clinical.csv`. |
+| `--primary-categorical`, `--primary-numerical` | at least one column | As in `gmri stats`: each is tested adjusted for the other primary variables. |
+| `--clinical-categorical`, `--clinical-numerical` | none | As in `gmri stats`: each in its own model, adjusted for all primary variables. |
+| `--components K ...` | all of the model's | The components, numbered as in `<model>__subject_coefficients.csv`, whose combinations are tested: every non-empty subset of them. 2 to 8 components; a model with more than 8 needs this option. |
+| `--n-permutations` | `10000` | Freedman–Lane permutations, shared by every combination. The smallest possible p is 1 / (n + 1). |
+| `--seed` | `0` | Seed of the permutations; the same seed gives the same tables, and the one-component rows the same `p_perm` as `gmri stats`. |
+| `--alpha` | `0.05` | Level of the Benjamini–Yekutieli selection of variables, and of the closed testing within the selected variables (at α·R/(m·H_m)). |
+| `--subject-prefix` | none | As in `gmri stats`. |
+
+- **Tests:** one MANCOVA per variable and combination, with Pillai's trace
+  and Freedman–Lane permutations of whole subjects. A combination's null
+  hypothesis is that none of its components goes along with the variable.
+- **Errors:** variables are selected by Benjamini–Yekutieli on their test of
+  all components; within a selected variable, closed testing controls the
+  familywise error over its combinations. `min_true` bounds how many
+  components of a combination truly go along with the variable.
+- **Skips:** a variable whose model leaves fewer than (components + 2)
+  residual degrees of freedom, or whose components are collinear once
+  adjusted, is not tested, and the `note` column says why. `--interaction`
+  is not available here.
+- **Errors before fitting:** a component number the model does not have, a
+  one-component model, or a model with more than 8 components without
+  `--components` stops the command.
+- **Terminal output:** per table, the smallest significant combinations of
+  each variable, with `min_true` and `p_closed`, and every `note`.
 
 ## `gmri predict`
 

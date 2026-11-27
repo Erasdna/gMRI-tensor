@@ -15,7 +15,9 @@ writes these tables to `<output-dir>/statistics/`:
 
 Whether a component's *time profile* predicts a clinical variable is a
 different question, answered by `gmri predict`
-([curve-prediction.md](curve-prediction.md)).
+([curve-prediction.md](curve-prediction.md)). Whether a variable goes along
+with a *combination* of components is answered by `gmri stats multivariate`
+([subject-statistics-multivariate.md](subject-statistics-multivariate.md)).
 
 This page explains what is tested, every column of the tables, which
 p-value to use, when to ask for interactions, and what to watch out for. The command line itself is

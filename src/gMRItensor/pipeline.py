@@ -75,6 +75,7 @@ from gMRItensor.options import DecompositionOptions
 from gMRItensor.options import DecompositionPlotOptions
 from gMRItensor.options import FitOptions
 from gMRItensor.options import GroupMapPlotOptions
+from gMRItensor.options import MultivariateStatisticsOptions
 from gMRItensor.options import options_from_json
 from gMRItensor.options import options_to_json
 from gMRItensor.options import OverviewPlotOptions
@@ -127,10 +128,14 @@ from gMRItensor.roi_groups import aggregate_roi_signal
 from gMRItensor.roi_groups import is_csf
 from gMRItensor.roi_groups import overview_blocks
 from gMRItensor.roi_groups import overview_regions
+from gMRItensor.subject_statistics import add_family_selection
 from gMRItensor.subject_statistics import add_fdr
 from gMRItensor.subject_statistics import add_interaction_fdr
+from gMRItensor.subject_statistics import clinical_combinations
 from gMRItensor.subject_statistics import clinical_effects
 from gMRItensor.subject_statistics import interaction_effects
+from gMRItensor.subject_statistics import MAX_COMBINATION_COMPONENTS
+from gMRItensor.subject_statistics import primary_combinations
 from gMRItensor.subject_statistics import primary_effects
 from gMRItensor.volumes import expand_roi_mode_to_voxels
 from nibabel.nifti1 import Nifti1Image
@@ -2396,6 +2401,133 @@ def format_subject_statistics(table: pd.DataFrame, title: str, alpha: float) -> 
         )
         lines = [
             f"{title}: significant effects (FDR p < {alpha}):",
+            shown.to_string(index=False),
+        ]
+    notes = table.loc[table["note"] != "", ["term", "note"]].drop_duplicates()
+    lines += [f"  note, {term}: {note}" for term, note in notes.itertuples(index=False)]
+    return "\n".join(lines)
+
+
+class MultivariateStatisticsResult(NamedTuple):
+    """`run_multivariate_statistics` output: the `primary` table, the
+    `clinical` one (None without clinical columns) and the CSV files
+    written."""
+
+    primary: pd.DataFrame
+    clinical: pd.DataFrame | None
+    files: list[Path]
+
+
+def _chosen_components(chosen: tuple[int, ...], rank: int) -> tuple[int, ...]:
+    """`--components`, or all `rank` components; raises `ValueError` for a
+    1-component model, a component above `rank`, or more components than
+    can be combined."""
+    if rank < 2:
+        raise ValueError(
+            f"the model has {rank} component; combinations need at least 2 components",
+        )
+    above = [c for c in chosen if c > rank]
+    if above:
+        raise ValueError(f"--components {above}: the model has {rank} components")
+    if not chosen and rank > MAX_COMBINATION_COMPONENTS:
+        raise ValueError(
+            f"the model has {rank} components; choose at most "
+            f"{MAX_COMBINATION_COMPONENTS} with --components",
+        )
+    return chosen or tuple(range(1, rank + 1))
+
+
+def run_multivariate_statistics(
+    options: MultivariateStatisticsOptions,
+) -> MultivariateStatisticsResult:
+    """`gmri stats multivariate`: each variable against every combination
+    of one model's components -> tables.
+
+    Subjects, coefficients (`<model>__subject_coefficients.csv`) and
+    adjustments as in `run_subject_statistics`; the columns `components`
+    of the coefficients are combined (`primary_combinations`,
+    `clinical_combinations`, each with `add_family_selection`). Writes
+    `<output_dir>/statistics/<model>__subject_stats_multivariate_primary.csv`
+    and, with clinical columns, `..._multivariate_clinical.csv`, with
+    `<subject_prefix>_` in front when one is set, and records the settings
+    in `<output_dir>/stats_multivariate.json`. Raises `ValueError` as
+    `run_subject_statistics`, and for `components` the model does not allow
+    (`_chosen_components`).
+    """
+    inputs = _stats_inputs(options.model, options.subject_info)
+    coefficients = scale_mode(subject_coefficients(inputs.saved)[inputs.keep])
+    components = _chosen_components(options.components, coefficients.shape[1])
+    coefficients = coefficients[:, [c - 1 for c in components]]
+    arguments: dict[str, Any] = {
+        "categorical": options.categorical,
+        "n_permutations": options.n_permutations,
+        "seed": options.seed,
+        "components": components,
+    }
+    tables: dict[str, pd.DataFrame] = {
+        "primary": primary_combinations(
+            coefficients,
+            inputs.info,
+            options.primary,
+            **arguments,
+        ),
+    }
+    if options.clinical:
+        tables["clinical"] = clinical_combinations(
+            coefficients,
+            inputs.info,
+            options.clinical,
+            options.primary,
+            **arguments,
+        )
+    out_dir = Path(options.output_dir) / "statistics"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    prefix = f"{options.subject_prefix}_" if options.subject_prefix else ""
+    files = []
+    for name in tables:
+        tables[name] = add_family_selection(tables[name], options.alpha)
+        path = out_dir / f"{prefix}{inputs.stem}__subject_stats_multivariate_{name}.csv"
+        tables[name].to_csv(path, index=False)
+        files.append(path)
+    write_provenance(Path(options.output_dir), "stats_multivariate", options)
+    return MultivariateStatisticsResult(
+        tables["primary"],
+        tables.get("clinical"),
+        files,
+    )
+
+
+def minimal_significant(table: pd.DataFrame) -> pd.DataFrame:
+    """The significant rows of a combinations table with no significant
+    proper subset of the same term: where each variable's signal is
+    narrowed down to."""
+    significant = table[table["significant"]]
+    keep = []
+    for term, rows in significant.groupby("term", sort=False):
+        sets = {i: set(name.split("+")) for i, name in rows["components"].items()}
+        keep += [i for i, s in sets.items() if not any(o < s for o in sets.values())]
+    return significant.loc[sorted(keep)]
+
+
+def format_multivariate_statistics(
+    table: pd.DataFrame,
+    title: str,
+    alpha: float,
+) -> str:
+    """The terminal lines of `table`'s minimal significant combinations
+    (`minimal_significant`), and its notes."""
+    minimal = minimal_significant(table)
+    if minimal.empty:
+        lines = [f"{title}: no significant combinations (alpha {alpha})."]
+    else:
+        shown = minimal[["term", "level", "components", "n", "min_true", "p_closed"]]
+        shown = shown.assign(
+            min_true=shown["min_true"].astype(int),
+            p_closed=shown["p_closed"].map("{:.3g}".format),
+        )
+        lines = [
+            f"{title}: significant combinations, smallest first (alpha {alpha}; "
+            f"closed testing at {table['alpha_within'].max():.3g}):",
             shown.to_string(index=False),
         ]
     notes = table.loc[table["note"] != "", ["term", "note"]].drop_duplicates()

@@ -10,13 +10,18 @@ the term's partial F (Freedman & Lane 1983; Winkler et al. 2014),
 BH-corrected per table (`add_fdr`). `docs/subject-statistics.md` explains
 every column.
 """
+import itertools
 from collections.abc import Collection
+from collections.abc import Iterator
+from collections.abc import Mapping
 from collections.abc import Sequence
 from typing import Any
+from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
+from scipy.stats import f as f_distribution
 from scipy.stats import norm
 from scipy.stats import pearsonr
 from statsmodels.stats.multitest import multipletests
@@ -371,17 +376,30 @@ def _term_rows(
     return rows
 
 
-def _effects(
+class _Sample(NamedTuple):
+    """One `(term, nuisance)` test: the subjects with every value it needs
+    (`data`, their coefficient rows `y`), the permutation `orders`, and a
+    `note` naming nuisance terms left out as constant there."""
+
+    term: str
+    nuisance: list[str]
+    data: pd.DataFrame
+    y: np.ndarray
+    orders: np.ndarray
+    note: str
+
+
+def _samples(
     coefficients: np.ndarray,
     info: pd.DataFrame,
     tests: Sequence[tuple[str, Sequence[str]]],
     categorical: Collection[str],
     n_permutations: int,
     seed: int,
-) -> pd.DataFrame:
-    """One `_term_rows` per `(term, nuisance)` in `tests`, each in the
-    subjects with every value it needs; a nuisance term that is constant
-    there is left out with a note."""
+) -> Iterator[_Sample]:
+    """A `_Sample` per `(term, nuisance)` in `tests`, in the subjects with
+    every value it needs; a nuisance term that is constant there is left
+    out with a note."""
     coefficients = np.asarray(coefficients, dtype=float)
     if len(coefficients) != len(info):
         raise ValueError(
@@ -391,7 +409,6 @@ def _effects(
         dict.fromkeys(t for term, nuisance in tests for t in [term, *nuisance]),
     )
     data = _clean(info, terms, categorical)
-    rows = []
     for term, nuisance in tests:
         complete = data[[term, *nuisance]].notna().all(axis=1).to_numpy()
         sample = data[complete]
@@ -401,14 +418,42 @@ def _effects(
             if constant
             else ""
         )
-        rows += _term_rows(
-            coefficients[complete],
-            sample,
+        yield _Sample(
             term,
             [t for t in nuisance if t not in constant],
-            categorical,
+            sample,
+            coefficients[complete],
             permutations(int(complete.sum()), n_permutations, seed),
             note,
+        )
+
+
+def _effects(
+    coefficients: np.ndarray,
+    info: pd.DataFrame,
+    tests: Sequence[tuple[str, Sequence[str]]],
+    categorical: Collection[str],
+    n_permutations: int,
+    seed: int,
+) -> pd.DataFrame:
+    """One `_term_rows` per `(term, nuisance)` in `tests` (`_samples`)."""
+    rows = []
+    for sample in _samples(
+        coefficients,
+        info,
+        tests,
+        categorical,
+        n_permutations,
+        seed,
+    ):
+        rows += _term_rows(
+            sample.y,
+            sample.data,
+            sample.term,
+            sample.nuisance,
+            categorical,
+            sample.orders,
+            sample.note,
         )
     table = pd.DataFrame(rows).reindex(columns=COLUMNS)
     table = table.sort_values("component", kind="stable", ignore_index=True)
@@ -685,4 +730,388 @@ def add_fdr(
         adjusted.get(tuple(key), np.nan) for key in table[keys].to_numpy()
     ]
     table["significant"] = table["p_fdr"] < alpha
+    return table
+
+
+# --------------------------------------------------------------------------
+# Every combination of components (`gmri stats multivariate`)
+
+#: Most components whose subsets are all tested (2^8 - 1 = 255 subsets).
+MAX_COMBINATION_COMPONENTS = 8
+#: The columns of a `primary_combinations` / `clinical_combinations` table;
+#: `_k` columns repeat per component number (`multivariate_columns`).
+MULTIVARIATE_COLUMNS = (
+    "term",
+    "level",
+    "components",
+    "size",
+    "n",
+    "covariates",
+    "pillai",
+    "f_value",
+    "df1",
+    "df2",
+    "p_parametric",
+    "p_perm",
+    "family_p_fdr",
+    "alpha_within",
+    "p_closed",
+    "significant",
+    "min_true",
+    "canonical_r2",
+    "canonical_r2_adj",
+    "std_weight_k",
+    "structure_r_k",
+    "note",
+)
+
+
+def multivariate_columns(components: Sequence[int]) -> list[str]:
+    """`MULTIVARIATE_COLUMNS` with each `_k` column once per component."""
+    columns: list[str] = []
+    for column in MULTIVARIATE_COLUMNS:
+        if column.endswith("_k"):
+            columns += [f"{column[:-1]}{c}" for c in components]
+        else:
+            columns.append(column)
+    return columns
+
+
+def component_subsets(k: int) -> list[tuple[int, ...]]:
+    """Every non-empty subset of `range(k)`, by size, then in order."""
+    return [
+        subset
+        for size in range(1, k + 1)
+        for subset in itertools.combinations(range(k), size)
+    ]
+
+
+def pillai_subsets(
+    y: np.ndarray,
+    nuisance: np.ndarray,
+    effect: np.ndarray,
+    orders: np.ndarray,
+    subsets: Sequence[Sequence[int]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pillai's trace of the `effect` columns given the `nuisance` columns,
+    for each of `subsets` of the columns of `y` as one response, and its
+    Freedman-Lane permutation p-value.
+
+    As `freedman_lane`, with the rows of the reduced model's residuals
+    permuted whole, so the columns of `y` keep their correlation. V = |S| -
+    tr(E T^-1), with T and E the residual SSCP matrices of the reduced and
+    the full model; the observed and the permuted V are computed alike. For
+    one column V is the partial R^2, and p equals `freedman_lane`'s.
+    Returns `(V, p)`, one value per subset.
+    """
+    y = np.asarray(y, dtype=float)
+    residual_full = _residual_maker(np.column_stack([nuisance, effect]))
+    residual_reduced = _residual_maker(nuisance)
+    index = [np.asarray(subset) for subset in subsets]
+
+    def statistic(values: np.ndarray) -> np.ndarray:
+        reduced = np.einsum("ij,...jk->...ik", residual_reduced, values)
+        full = np.einsum("ij,...jk->...ik", residual_full, values)
+        total = np.einsum("...ji,...jk->...ik", reduced, reduced)
+        error = np.einsum("...ji,...jk->...ik", full, full)
+        out = np.empty(values.shape[:-2] + (len(index),))
+        for i, columns in enumerate(index):
+            block = (..., columns[:, None], columns)
+            ratio = np.linalg.solve(total[block], error[block])
+            out[..., i] = len(columns) - np.trace(ratio, axis1=-2, axis2=-1)
+        return out
+
+    observed = statistic(y)
+    residuals = residual_reduced @ y
+    exceed = np.zeros(len(index))
+    for start in range(0, len(orders), _CHUNK):
+        permuted = residuals[orders[start:][:_CHUNK]]
+        exceed += (statistic(permuted) >= observed * (1 - 1e-10)).sum(0)
+    return observed, (1 + exceed) / (1 + len(orders))
+
+
+def pillai_f(
+    pillai: float,
+    size: int,
+    q: int,
+    dfe: int,
+) -> tuple[float, float, float, float]:
+    """Pillai's trace as F, for `size` responses, a `q`-column term and the
+    full model's `dfe` residual degrees of freedom: `(F, df1, df2, p)`.
+    Exact when `size` or `q` is 1, otherwise Pillai's approximation."""
+    s = min(size, q)
+    m = (abs(size - q) - 1) / 2
+    half = (dfe - size - 1) / 2
+    df1 = s * (2 * m + s + 1)
+    df2 = s * (2 * half + s + 1)
+    f_value = df2 / df1 * pillai / (s - pillai)
+    return f_value, df1, df2, float(f_distribution.sf(f_value, df1, df2))
+
+
+def closed_testing(
+    p: Mapping[tuple[int, ...], float],
+) -> dict[tuple[int, ...], float]:
+    """Closed-testing adjusted p-values (Marcus, Peritz & Gabriel 1976):
+    each subset's adjusted p is the largest `p` of the subsets that contain
+    it. `p` holds every non-empty subset of the same components, each
+    tested for the intersection of its components' nulls."""
+    sets = {subset: set(subset) for subset in p}
+    return {
+        subset: max(p[other] for other in p if sets[subset] <= sets[other])
+        for subset in p
+    }
+
+
+def true_discovery_bound(
+    p_closed: Mapping[tuple[int, ...], float],
+    level: float,
+) -> dict[tuple[int, ...], int]:
+    """Per subset, a lower bound on how many of its components truly go
+    along with the variable, valid for all subsets at once at `level`
+    (Goeman & Solari 2011): min |S - I| over the subsets I that closed
+    testing does not reject (`p_closed` > `level`), the empty set
+    included."""
+    kept: list[set[int]] = [set()]
+    kept += [set(s) for s, p in p_closed.items() if not p <= level]
+    return {subset: min(len(set(subset) - i) for i in kept) for subset in p_closed}
+
+
+def canonical_direction(
+    y: np.ndarray,
+    nuisance: np.ndarray,
+    x: np.ndarray,
+) -> tuple[float, np.ndarray, np.ndarray]:
+    """The combination of the columns of `y` that goes along best with the
+    numerical column `x`, both adjusted for `nuisance`: `(r2, std_weight,
+    structure_r)`.
+
+    `r2` is the squared canonical correlation (= Pillai's trace of `x`).
+    `std_weight` weighs each column per adjusted SD, sqrt(T_kk / nu) with
+    nu = n - rank(nuisance), scaled so the combination has unit variance;
+    `structure_r` is each column's correlation with the combination. Signed
+    so that the combination rises with `x`.
+    """
+    residual = _residual_maker(nuisance)
+    y_adjusted = residual @ np.asarray(y, dtype=float)
+    x_adjusted = residual @ np.asarray(x, dtype=float)
+    total = y_adjusted.T @ y_adjusted
+    weights = np.linalg.solve(total, y_adjusted.T @ x_adjusted)
+    variate = y_adjusted @ weights
+    nu = len(x_adjusted) - np.linalg.matrix_rank(nuisance)
+    spread = variate @ variate
+    r2 = float((x_adjusted @ variate) ** 2 / ((x_adjusted @ x_adjusted) * spread))
+    std_weight = weights * np.sqrt(np.diag(total) / nu) / np.sqrt(spread / nu)
+    structure_r = (y_adjusted.T @ variate) / np.sqrt(np.diag(total) * spread)
+    return r2, std_weight, structure_r
+
+
+def _combination_rows(
+    sample: _Sample,
+    categorical: Collection[str],
+    components: Sequence[int],
+) -> list[dict[str, Any]]:
+    """Rows of `sample.term` against every subset of the columns of
+    `sample.y` (numbered `components`), one per subset. A variable whose
+    model leaves too few residual df for all the columns, or whose columns
+    are collinear once adjusted, is skipped whole, so the closed-testing
+    lattice is complete or absent."""
+    y, data, term, nuisance = sample.y, sample.data, sample.term, sample.nuisance
+    n, k = y.shape
+    covariates = " + ".join(nuisance)
+    design, labels = design_columns(data, [*nuisance, term], categorical)
+    tested = list(labels[term])
+    n_params = design.shape[1] + 1
+    full = np.column_stack([np.ones(n), design.to_numpy()])
+    reduced = np.column_stack([np.ones(n), design.drop(columns=tested).to_numpy()])
+    dfe = n - np.linalg.matrix_rank(full)
+    reason = _skip_reason(data, term, categorical, n_params)
+    if not reason and np.linalg.matrix_rank(full) < full.shape[1]:
+        reason = f"'{term}' is collinear with {covariates or 'the intercept'}"
+    if not reason and dfe < k + 2:
+        reason = f"{n} subjects for {n_params} model parameters and {k} components"
+    if not reason and np.linalg.matrix_rank(_residual_maker(reduced) @ y) < k:
+        reason = (
+            "components collinear after adjusting for "
+            f"{covariates or 'the intercept'}"
+        )
+    one_df = len(tested) == 1
+    subsets = component_subsets(k)
+    base = {
+        "term": term,
+        "level": labels[term][tested[0]] if one_df else "",
+        "n": n,
+        "covariates": covariates,
+    }
+    names = ["+".join(str(components[i]) for i in subset) for subset in subsets]
+    if reason:
+        note = "; ".join(filter(None, [sample.note, reason]))
+        return [
+            base | {"components": name, "size": len(subset), "note": note}
+            for subset, name in zip(subsets, names)
+        ]
+
+    direction = (
+        ""
+        if one_df
+        else f"no combination direction for the {len(tested)} contrasts of '{term}'"
+    )
+    note = "; ".join(filter(None, [sample.note, direction]))
+    effect = design[tested].to_numpy()
+    pillai, p_perm = pillai_subsets(y, reduced, effect, sample.orders, subsets)
+    nu = n - np.linalg.matrix_rank(reduced)
+    rows = []
+    for subset, name, value, p in zip(subsets, names, pillai, p_perm):
+        f_value, df1, df2, p_parametric = pillai_f(value, len(subset), len(tested), dfe)
+        row = base | {
+            "components": name,
+            "size": len(subset),
+            "pillai": value,
+            "f_value": f_value,
+            "df1": df1,
+            "df2": df2,
+            "p_parametric": p_parametric,
+            "p_perm": p,
+            "note": note,
+        }
+        if one_df:
+            r2, std_weight, structure_r = canonical_direction(
+                y[:, list(subset)],
+                reduced,
+                effect[:, 0],
+            )
+            row["canonical_r2"] = r2
+            row["canonical_r2_adj"] = 1 - (1 - r2) * nu / (nu - len(subset))
+            for i, weight, correlation in zip(subset, std_weight, structure_r):
+                row[f"std_weight_{components[i]}"] = weight
+                row[f"structure_r_{components[i]}"] = correlation
+        rows.append(row)
+    return rows
+
+
+def _combinations(
+    coefficients: np.ndarray,
+    info: pd.DataFrame,
+    tests: Sequence[tuple[str, Sequence[str]]],
+    categorical: Collection[str],
+    n_permutations: int,
+    seed: int,
+    components: Sequence[int] | None,
+) -> pd.DataFrame:
+    """`_combination_rows` per `(term, nuisance)` in `tests` (`_samples`)."""
+    k = np.asarray(coefficients).shape[1]
+    components = tuple(range(1, k + 1)) if components is None else tuple(components)
+    if len(components) != k:
+        raise ValueError(f"{len(components)} component numbers for {k} columns")
+    if k > MAX_COMBINATION_COMPONENTS:
+        raise ValueError(
+            f"{k} components: at most {MAX_COMBINATION_COMPONENTS} can be combined",
+        )
+    rows = []
+    for sample in _samples(
+        coefficients,
+        info,
+        tests,
+        categorical,
+        n_permutations,
+        seed,
+    ):
+        rows += _combination_rows(sample, categorical, components)
+    table = pd.DataFrame(rows).reindex(columns=multivariate_columns(components))
+    table["note"] = table["note"].fillna("")
+    table["significant"] = False
+    return table
+
+
+def primary_combinations(
+    coefficients: np.ndarray,
+    info: pd.DataFrame,
+    primary: Sequence[str],
+    categorical: Collection[str],
+    n_permutations: int = 10000,
+    seed: int = 0,
+    components: Sequence[int] | None = None,
+) -> pd.DataFrame:
+    """Each `primary` term, adjusted for the other primary terms, against
+    every combination of the columns of `coefficients`: one row per term and
+    non-empty subset of columns (`MULTIVARIATE_COLUMNS`), with the
+    selection columns left for `add_family_selection`. `components` numbers
+    the columns (default 1, 2, ...). Arguments otherwise as in
+    `primary_effects`."""
+    tests = [(term, [t for t in primary if t != term]) for term in primary]
+    return _combinations(
+        coefficients,
+        info,
+        tests,
+        categorical,
+        n_permutations,
+        seed,
+        components,
+    )
+
+
+def clinical_combinations(
+    coefficients: np.ndarray,
+    info: pd.DataFrame,
+    clinical: Sequence[str],
+    primary: Sequence[str],
+    categorical: Collection[str],
+    n_permutations: int = 10000,
+    seed: int = 0,
+    components: Sequence[int] | None = None,
+) -> pd.DataFrame:
+    """Each `clinical` term, adjusted for all `primary` terms, against every
+    combination of components; as `primary_combinations`."""
+    tests = [(term, list(primary)) for term in clinical]
+    return _combinations(
+        coefficients,
+        info,
+        tests,
+        categorical,
+        n_permutations,
+        seed,
+        components,
+    )
+
+
+def add_family_selection(table: pd.DataFrame, alpha: float = 0.05) -> pd.DataFrame:
+    """`table` (`primary_combinations` / `clinical_combinations`) with its
+    error control, each variable being one family of subsets.
+
+    Families are selected by Benjamini-Yekutieli on the all-components
+    `p_perm` (`family_p_fdr`), which holds under any dependence between
+    variables. Within the R selected of m families, closed testing runs at
+    `alpha_within` = alpha R / (m H_m), H_m = sum 1/j (Benjamini & Bogomolov
+    2014, with the Yekutieli constant): `p_closed` (`closed_testing`),
+    `significant` = selected and `p_closed` <= `alpha_within`, and
+    `min_true` (`true_discovery_bound`; 0 in an unselected family).
+    Skipped variables get none of these.
+    """
+    table = table.copy()
+    full = table[table["size"] == table["size"].max()]
+    family = full.dropna(subset=["p_perm"]).set_index("term")["p_perm"]
+    m = len(family)
+    selected: set[str] = set()
+    level = 0.0
+    if m:
+        reject, corrected = multipletests(family.to_numpy(), alpha, "fdr_by")[:2]
+        table["family_p_fdr"] = table["term"].map(dict(zip(family.index, corrected)))
+        selected = set(family.index[reject])
+        harmonic = np.sum(1.0 / np.arange(1, m + 1))
+        # The same arithmetic as statsmodels' threshold, so every selected
+        # family's all-components p is at most `level`.
+        level = len(selected) / float(m) / harmonic * alpha
+    table["alpha_within"] = np.where(table["term"].isin(family.index), level, np.nan)
+    for term, rows in table.groupby("term", sort=False):
+        if term not in family.index:
+            continue
+        keys = [tuple(int(c) for c in name.split("+")) for name in rows["components"]]
+        closed = closed_testing(dict(zip(keys, rows["p_perm"])))
+        table.loc[rows.index, "p_closed"] = [closed[key] for key in keys]
+        bound = (
+            true_discovery_bound(closed, level)
+            if term in selected
+            else dict.fromkeys(keys, 0)
+        )
+        table.loc[rows.index, "min_true"] = [bound[key] for key in keys]
+    table["significant"] = table["term"].isin(selected) & (table["p_closed"] <= level)
     return table

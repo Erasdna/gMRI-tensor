@@ -28,6 +28,7 @@ from gMRItensor.options import DecompositionPlotOptions
 from gMRItensor.options import DistributedOptions
 from gMRItensor.options import FitOptions
 from gMRItensor.options import GroupMapPlotOptions
+from gMRItensor.options import MultivariateStatisticsOptions
 from gMRItensor.options import OverviewPlotOptions
 from gMRItensor.options import PreprocessingOptions
 from gMRItensor.options import ReplicabilityOptions
@@ -823,18 +824,13 @@ def _interaction_pair(text: str) -> tuple[str, str]:
     return clinical, primary
 
 
-def _add_stats(commands: Any) -> None:
-    parser = commands.add_parser(
-        "stats",
-        help="covariate-adjusted tests of a model's subject coefficients",
-        description=(
-            "Test each component's subject coefficients against subject-info "
-            "columns. Each primary column is adjusted for the other primary "
-            "columns, each clinical column for all primary columns; p-values are "
-            "Freedman-Lane permutation p-values, FDR-corrected per table. See "
-            "docs/subject-statistics.md for every output column."
-        ),
-    )
+#: The actions of `gmri stats`; without one, `univariate` runs.
+_STATS_ACTIONS = ("univariate", "multivariate")
+
+
+def _add_stats_arguments(parser: argparse.ArgumentParser, alpha_help: str) -> Any:
+    """The arguments `gmri stats univariate` and `multivariate` share;
+    returns the variables group, for action-specific ones."""
     parser.add_argument(
         "--model",
         type=Path,
@@ -870,16 +866,6 @@ def _add_stats(commands: Any) -> None:
                 metavar="COLUMN",
                 help=f"{kind} {role} columns, {about}",
             )
-    columns.add_argument(
-        "--interaction",
-        nargs="+",
-        default=[],
-        type=_interaction_pair,
-        metavar="CLINICAL:PRIMARY",
-        help="also the slope of a numerical clinical column within each level "
-        "of a categorical primary column, and the slopes' differences, e.g. "
-        "egfr:diagnosis (written to <model>__subject_stats_interactions.csv)",
-    )
     parser.add_argument(
         "--n-permutations",
         type=int,
@@ -896,7 +882,7 @@ def _add_stats(commands: Any) -> None:
         "--alpha",
         type=float,
         default=0.05,
-        help="FDR level for the significant column (default: %(default)g)",
+        help=f"{alpha_help} (default: %(default)g)",
     )
     parser.add_argument(
         "--subject-prefix",
@@ -905,6 +891,84 @@ def _add_stats(commands: Any) -> None:
         help="prepended as PREFIX_ to the table names, to keep tables for "
         "different variable sets apart",
     )
+    return columns
+
+
+def _add_stats(commands: Any) -> None:
+    parser = commands.add_parser(
+        "stats",
+        help="covariate-adjusted tests of a model's subject coefficients",
+        description=(
+            "Test a model's subject coefficients against subject-info columns: "
+            "per component (univariate), or every combination of components "
+            "(multivariate). Without an action, `gmri stats ...` runs "
+            "univariate."
+        ),
+    )
+    actions = parser.add_subparsers(dest="action", required=True)
+    univariate = actions.add_parser(
+        "univariate",
+        help="each component on its own (the default)",
+        description=(
+            "Test each component's subject coefficients against subject-info "
+            "columns. Each primary column is adjusted for the other primary "
+            "columns, each clinical column for all primary columns; p-values are "
+            "Freedman-Lane permutation p-values, FDR-corrected per table. See "
+            "docs/subject-statistics.md for every output column."
+        ),
+    )
+    columns = _add_stats_arguments(
+        univariate,
+        "FDR level for the significant column",
+    )
+    columns.add_argument(
+        "--interaction",
+        nargs="+",
+        default=[],
+        type=_interaction_pair,
+        metavar="CLINICAL:PRIMARY",
+        help="also the slope of a numerical clinical column within each level "
+        "of a categorical primary column, and the slopes' differences, e.g. "
+        "egfr:diagnosis (written to <model>__subject_stats_interactions.csv)",
+    )
+    multivariate = actions.add_parser(
+        "multivariate",
+        help="each variable against every combination of components",
+        description=(
+            "Test each subject-info column, adjusted as in `gmri stats "
+            "univariate`, against every combination of the model's components "
+            "jointly (MANCOVA, Pillai's trace, Freedman-Lane permutations). "
+            "Variables are selected by Benjamini-Yekutieli on the test of all "
+            "components; within the selected ones, closed testing controls the "
+            "familywise error over the combinations. See "
+            "docs/subject-statistics-multivariate.md for every output column."
+        ),
+    )
+    _add_stats_arguments(
+        multivariate,
+        "level of the Benjamini-Yekutieli selection of variables and of the "
+        "closed testing within the selected ones",
+    )
+    multivariate.add_argument(
+        "--components",
+        nargs="+",
+        type=int,
+        default=[],
+        metavar="K",
+        help="components (numbered as in <model>__subject_coefficients.csv) "
+        "whose combinations are tested, 2 to 8 (default: all of the model's; "
+        "needed above 8)",
+    )
+
+
+def _normalise_stats_argv(argv: Sequence[str]) -> list[str]:
+    """`gmri stats ...` without an action as `gmri stats univariate ...`,
+    as before the actions existed; `gmri stats -h` still lists them."""
+    argv = list(argv)
+    named = argv[1:2] and argv[1] in (*_STATS_ACTIONS, "-h", "--help")
+    if argv[:1] == ["stats"] and not named:
+        argv.insert(1, "univariate")
+    return argv
 
 
 def _add_predict(commands: Any) -> None:
@@ -1290,7 +1354,47 @@ def _plot_decomposition(args: argparse.Namespace) -> None:
     )
 
 
+def _run_stats_multivariate(args: argparse.Namespace) -> None:
+    options = MultivariateStatisticsOptions(
+        model=args.model,
+        subject_info=args.subject_info,
+        output_dir=args.output_dir,
+        primary_categorical=tuple(args.primary_categorical),
+        primary_numerical=tuple(args.primary_numerical),
+        clinical_categorical=tuple(args.clinical_categorical),
+        clinical_numerical=tuple(args.clinical_numerical),
+        components=tuple(args.components),
+        n_permutations=args.n_permutations,
+        seed=args.seed,
+        alpha=args.alpha,
+        subject_prefix=args.subject_prefix,
+    )
+    result = pipeline.run_multivariate_statistics(options)
+    print(
+        pipeline.format_multivariate_statistics(
+            result.primary,
+            "Primary",
+            options.alpha,
+        ),
+    )
+    if result.clinical is not None:
+        print(
+            pipeline.format_multivariate_statistics(
+                result.clinical,
+                "Clinical (adjusted for the primary columns)",
+                options.alpha,
+            ),
+        )
+    print(
+        f"Tables: {', '.join(str(path) for path in result.files)}. Column "
+        "meanings: docs/subject-statistics-multivariate.md.",
+    )
+
+
 def _run_stats(args: argparse.Namespace) -> None:
+    if args.action == "multivariate":
+        _run_stats_multivariate(args)
+        return
     options = SubjectStatisticsOptions(
         model=args.model,
         subject_info=args.subject_info,
@@ -1371,7 +1475,7 @@ def _run_plot(args: argparse.Namespace) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     """Run `gmri ...`; 0 on success, 2 on a user error."""
     argv = list(sys.argv[1:] if argv is None else argv)
-    args = _parser().parse_args(argv)
+    args = _parser().parse_args(_normalise_stats_argv(argv))
     args.argv = argv
     handlers: dict[str, Callable[[argparse.Namespace], None]] = {
         "preprocess": _run_preprocess,

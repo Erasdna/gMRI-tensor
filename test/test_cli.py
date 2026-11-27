@@ -5,12 +5,14 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
+from gMRItensor.cli import _normalise_stats_argv
 from gMRItensor.cli import main
 from gMRItensor.jobs import FitTask
 from gMRItensor.jobs import RestartResult
 from gMRItensor.model_io import save_decomposition
 from gMRItensor.model_io import SavedDecomposition
 from gMRItensor.reproducibility import write_reproducibility
+from gMRItensor.subject_statistics import multivariate_columns
 
 
 def _run(argv: list[Any]) -> int:
@@ -710,6 +712,12 @@ def test_cli_parses_fit_options_and_modes() -> None:
         (["decompose", "run", "--help"], ["--exclude-subjects"]),
         (["replicability", "run", "--help"], ["--job", "--engine"]),
         (["plot", "--help"], ["statistics", "overview", "decomposition"]),
+        (["stats", "--help"], ["univariate", "multivariate"]),
+        (["stats", "univariate", "--help"], ["--interaction", "--primary-numerical"]),
+        (
+            ["stats", "multivariate", "--help"],
+            ["--components", "--primary-numerical", "--alpha", "Yekutieli"],
+        ),
         (["plot", "statistics", "--help"], ["--region", "--rois", "--relaxivity"]),
         (["plot", "overview", "--help"], ["--z-cut", "--relaxivity", "Iglewicz"]),
         (
@@ -840,6 +848,148 @@ def test_cli_stats(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert _run([*argv[:-2], "--primary-numerical", "sex"]) == 2
     with pytest.raises(SystemExit):
         _run([*argv, "--interaction", "egfr"])
+
+
+@pytest.mark.parametrize(
+    "argv, expected",
+    [
+        (["stats", "--model", "m"], ["stats", "univariate", "--model", "m"]),
+        (["stats"], ["stats", "univariate"]),
+        (["stats", "univariate", "--model", "m"], None),
+        (["stats", "multivariate", "--model", "m"], None),
+        (["stats", "-h"], None),
+        (["stats", "--help"], None),
+        (["decompose", "run"], None),
+        ([], None),
+    ],
+)
+def test_bare_stats_means_univariate(
+    argv: list[str],
+    expected: list[str] | None,
+) -> None:
+    assert _normalise_stats_argv(argv) == (argv if expected is None else expected)
+
+
+def _stats_study(tmp_path: Path, rank: int, n: int = 16) -> tuple[Path, Path]:
+    """A saved CP model of `n` subjects at `rank`, every component higher in
+    PD (saving sorts the components), and a subject-info CSV for them."""
+    rng = np.random.default_rng(0)
+    subjects = [f"sub-{i:02d}" for i in range(n)]
+    diagnosis = np.repeat(["Control", "PD"], n // 2)
+    subject_mode = rng.uniform(1, 2, (n, rank))
+    subject_mode += 2 * (diagnosis == "PD")[:, None]
+    model_dir = tmp_path / f"cp_rank_{rank}"
+    model_dir.mkdir()
+    save_decomposition(
+        model_dir / "model.h5",
+        SavedDecomposition(
+            method="cp",
+            rank=rank,
+            error=0.1,
+            weights=np.ones(rank),
+            subject_mode=subject_mode,
+            label_mode=rng.uniform(size=(4, rank)),
+            subjects=np.array(subjects),
+            timepoints=np.arange(3),
+            labels=np.arange(4),
+            label_index=np.zeros(4, dtype=int),
+            time_mode=rng.uniform(size=(3, rank)),
+        ),
+    )
+    info = pd.DataFrame(
+        {
+            "subjects": subjects,
+            "diagnosis": diagnosis,
+            "sex": np.tile(["F", "M"], n // 2),
+            "age": rng.normal(65, 8, n).round(1),
+            "egfr": rng.normal(90, 10, n).round(0),
+        },
+    )
+    subject_info = tmp_path / "subjects.csv"
+    info.to_csv(subject_info, index=False)
+    return model_dir, subject_info
+
+
+def _stats_argv(action: list[str], model: Path, info: Path, out: Path) -> list[Any]:
+    return [
+        "stats",
+        *action,
+        "--model",
+        model,
+        "--subject-info",
+        info,
+        "--output-dir",
+        out,
+        "--primary-categorical",
+        "diagnosis",
+        "sex",
+        "--primary-numerical",
+        "age",
+        "--clinical-numerical",
+        "egfr",
+        "--n-permutations",
+        200,
+    ]
+
+
+def test_cli_stats_univariate_is_bare_stats(tmp_path: Path) -> None:
+    model, info = _stats_study(tmp_path, rank=2)
+    assert _run(_stats_argv([], model, info, tmp_path / "bare")) == 0
+    assert _run(_stats_argv(["univariate"], model, info, tmp_path / "named")) == 0
+    for table in ("primary", "clinical"):
+        name = f"cp_rank_2__subject_stats_{table}.csv"
+        pd.testing.assert_frame_equal(
+            pd.read_csv(tmp_path / "bare" / "statistics" / name),
+            pd.read_csv(tmp_path / "named" / "statistics" / name),
+        )
+
+
+def test_cli_stats_multivariate(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    model, info = _stats_study(tmp_path, rank=3)
+    results = tmp_path / "results"
+    argv = _stats_argv(["multivariate"], model, info, results)
+
+    assert _run([*argv, "--components", 1, 3, "--subject-prefix", "pre"]) == 0
+    out = capsys.readouterr().out
+    assert "Primary: significant combinations" in out
+    statistics = results / "statistics"
+    primary = pd.read_csv(
+        statistics / "pre_cp_rank_3__subject_stats_multivariate_primary.csv",
+    )
+    clinical = pd.read_csv(
+        statistics / "pre_cp_rank_3__subject_stats_multivariate_clinical.csv",
+    )
+    assert list(primary.columns) == multivariate_columns((1, 3))
+    assert primary["components"].unique().tolist() == ["1", "3", "1+3"]
+    assert set(clinical["term"]) == {"egfr"}
+    rows = primary.set_index(["term", "components"])
+    assert rows.loc[("diagnosis", "1"), "significant"]
+    assert (results / "stats_multivariate.json").exists()
+    assert not (statistics / "pre_cp_rank_3__subject_stats_primary.csv").exists()
+
+    assert _run(argv) == 0
+    assert (statistics / "cp_rank_3__subject_stats_multivariate_primary.csv").exists()
+    # A component the model does not have, and a 1-component model.
+    assert _run([*argv, "--components", 1, 4]) == 2
+    assert "the model has 3 components" in capsys.readouterr().err
+    (tmp_path / "single").mkdir()
+    single, single_info = _stats_study(tmp_path / "single", rank=1)
+    assert _run(_stats_argv(["multivariate"], single, single_info, results)) == 2
+    assert "at least 2 components" in capsys.readouterr().err
+
+
+def test_cli_stats_multivariate_needs_components_above_8(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    model, info = _stats_study(tmp_path, rank=9, n=20)
+    argv = _stats_argv(["multivariate"], model, info, tmp_path / "results")
+    assert _run(argv) == 2
+    assert "choose at most 8 with --components" in capsys.readouterr().err
+    assert _run([*argv, "--components", 1, 2, 9]) == 0
 
 
 def _evolving_model(directory: Path, method: str, n: int, rng: Any) -> Path:
